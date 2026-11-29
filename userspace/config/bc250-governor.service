@@ -1,0 +1,15 @@
+[Unit]
+Description=AMD BC-250 SMU Dynamic GPU Governor
+After=multi-user.target
+Conflicts=cyan-skillfish-governor.service cyan-skillfish-governor-smu.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bc250 governor
+Restart=always
+RestartSec=5
+ManagedOOMPreference=avoid
+OOMScoreAdjust=-1000
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+---
+AllowShortIfStatementsOnASingleLine: AllIfsAndElse
+AllowShortCaseLabelsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: All
+IndentCaseLabels: true
+ColumnLimit: 140
+BreakBeforeBinaryOperators: NonAssignment
+CompactNamespaces: true
+FixNamespaceComments: true
+IndentPPDirectives: BeforeHash
+SortIncludes: CaseSensitive
+IncludeBlocks: Regroup
+IncludeIsMainRegex: '(_test)?$'
+IncludeCategories:
+  - Regex:    '^<[a-z_]+\.h>$'
+    Priority: 2
+  - Regex:    '^<[a-z_]+>$'
+    Priority: 1
+  - Regex:    '.*'
+    Priority: 3
+...

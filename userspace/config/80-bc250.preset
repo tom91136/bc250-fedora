@@ -1,0 +1,2 @@
+enable bc250-fan.service
+enable bc250-governor.service

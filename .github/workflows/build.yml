@@ -1,0 +1,289 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    outputs:
+      fedora: ${{ steps.releases.outputs.fedora }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - id: releases
+        run: |
+          fedora=$(make -s releases | jq -Rc 'split(" ") | map(tonumber)')
+          echo "fedora=$fedora" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: config
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ${{ fromJSON(needs.config.outputs.fedora) }}
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}-x86_64
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            make nodejs git-core tar gzip rpm-build createrepo_c dnf5-plugins
+
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: dnf -y builddep --setopt=install_weak_deps=False dkms/*.spec userspace/*.spec
+
+      - name: Build RPMs
+        run: make
+
+      - name: Assemble dnf repository
+        run: |
+          mkdir -p build/repo
+          cp build/rpms/*.rpm build/srpms/*.rpm build/repo/
+          createrepo_c build/repo
+          cd build/repo
+          sha256sum ./*.rpm repodata/* > SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: repo-fedora-${{ matrix.fedora }}
+          path: build/repo
+          if-no-files-found: error
+
+  test:
+    needs: [config, build]
+    if: ${{ !cancelled() && needs.config.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: ${{ fromJSON(needs.config.outputs.fedora) }}
+    container:
+      image: registry.fedoraproject.org/fedora:${{ matrix.fedora }}-x86_64
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False \
+            make nodejs git-core kmod busybox cpio qemu-system-x86-core gcc-c++ ocl-icd-devel opencl-headers \
+            hipcc rocm-hip-devel
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: repo-fedora-${{ matrix.fedora }}
+          path: repo
+
+      - name: Install the packages
+        run: |
+          (cd repo && sha256sum -c --quiet SHA256SUMS)
+          printf '[ci]\nname=ci\nbaseurl=file://%s\ngpgcheck=0\n' "$PWD/repo" > /etc/yum.repos.d/ci.repo
+          # no initramfs to maintain in a container
+          mkdir -p /etc/kernel/install.d /etc/dkms/framework.conf.d
+          ln -sf /dev/null /etc/kernel/install.d/50-dracut.install
+          echo 'post_transaction=""' > /etc/dkms/framework.conf.d/ci.conf
+          dnf -y install --setopt=install_weak_deps=False kernel-core kernel-modules kernel-devel-matched
+          dnf -y install --setopt=install_weak_deps=False bc250-rocm
+          kver=$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' kernel-devel | sort -V | tail -n 1)
+          echo "kver=$kver" >> "$GITHUB_ENV"
+
+      - name: Compile the DKMS modules
+        run: |
+          dkms autoinstall -k "$kver"
+          for m in amdgpu nct6687; do
+            path=$(modinfo -k "$kver" -n "$m")
+            [[ $path == */extra/* ]] || { echo "$m resolves to $path"; exit 1; }
+            modinfo -k "$kver" -F vermagic "$m" | grep "^$kver "
+          done
+          modinfo -k "$kver" -F parm amdgpu | grep '^bc250_'
+
+      - name: Check the services are enabled
+        run: systemctl is-enabled bc250-fan.service bc250-governor.service
+
+      - name: Check the firmware links and sleep masks
+        run: |
+          fw=/usr/lib/firmware
+          for f in sdma sdma1; do
+            link=$fw/updates/amdgpu/cyan_skillfish2_$f.bin.xz
+            [[ -L $link && $link -ef $fw/amdgpu/navi12_$f.bin.xz ]] ||
+              { echo "$link does not resolve to navi12_$f"; exit 1; }
+          done
+          for t in sleep suspend hybrid-sleep suspend-then-hibernate; do
+            [[ $(readlink "/etc/systemd/system/$t.target") == /dev/null ]] ||
+              { echo "$t.target is not masked"; exit 1; }
+          done
+
+      - name: Boot under QEMU
+        timeout-minutes: 30
+        run: |
+          dir=/usr/lib/modules/$kver
+          files=$(for m in amdgpu nct6687; do modprobe -S "$kver" --show-depends "$m"; done |
+            awk '$1 == "insmod" { print $2 }' | sort -u)
+
+          root=$(mktemp -d)
+          mkdir -p "$root"/{usr/bin,usr/lib/modprobe.d,usr/lib64,bbin,dev,proc,sys}
+          ln -s usr/bin "$root/bin"
+          ln -s usr/lib "$root/lib"
+          ln -s usr/lib64 "$root/lib64"
+          cp -L --parents $files "$dir"/modules.* $(ldd /usr/bin/kmod | grep -o '/[^ )]*') "$root"
+          cp -L /usr/bin/kmod "$(command -v busybox)" "$root/usr/bin/"
+          ln -s kmod "$root/usr/bin/modprobe"
+          cp /usr/lib/modprobe.d/bc250*.conf "$root/usr/lib/modprobe.d/"
+          cat > "$root/init" <<'INIT'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bbin
+          export PATH=/usr/bin:/bbin
+          mount -t proc proc /proc
+          mount -t sysfs sys /sys
+          mount -t devtmpfs dev /dev
+          result=passed
+          modprobe amdgpu || result=failed
+          while read -r keyword module options; do
+            [ "$keyword" = options ] || continue
+            for o in $options; do
+              value=$(cat "/sys/module/$module/parameters/${o%=*}")
+              echo "bc250-test: $module ${o%=*}=$value"
+              [ "$value" = "${o#*=}" ] || result=failed
+            done
+          done < /usr/lib/modprobe.d/bc250.conf
+          # QEMU has no Super I/O chip: the driver must link, probe and find none
+          if ! error=$(modprobe nct6687 2>&1); then
+            echo "bc250-test: $error"
+            case $error in *"No such device"*) ;; *) result=failed ;; esac
+          fi
+          echo "bc250-test: $result"
+          poweroff -f
+          INIT
+          chmod +x "$root/init"
+          (cd "$root" && find . | cpio -o -H newc --quiet) > /tmp/initrd
+
+          timeout 20m qemu-system-x86_64 -machine q35 -accel kvm -accel tcg -cpu max -smp 2 -m 2G \
+            -display none -monitor none -serial stdio -nic none -no-reboot \
+            -kernel "$dir/vmlinuz" -initrd /tmp/initrd -append 'console=ttyS0 panic=-1' </dev/null |
+            tee /tmp/console.log
+          if grep -aE 'Oops|\<BUG:|WARNING:|Unknown symbol|Kernel panic' /tmp/console.log; then
+            echo "the kernel reported the problems above"; exit 1
+          fi
+          grep -a '^bc250-test: passed' /tmp/console.log
+
+      - name: Compile the board suite
+        run: make build/board build/hip
+
+      - name: Remove the packages
+        run: |
+          files=$(rpm -ql bc250-rocm |
+            grep -E '^(/usr/lib/(firmware|modprobe\.d|modules-load\.d|dracut|systemd/sleep\.conf\.d)|/etc/systemd/system)/')
+          [ -n "$files" ]
+          dnf -y remove bc250-rocm bc250-amdgpu-dkms bc250-nct6687-dkms
+          for f in $files; do
+            [[ ! -e $f && ! -L $f ]] || { echo "left behind: $f"; exit 1; }
+          done
+
+  publish:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pages: read
+    container:
+      image: registry.fedoraproject.org/fedora:latest
+    steps:
+      - name: Install tools
+        run: |
+          dnf -y install --setopt=install_weak_deps=False nodejs tar gzip createrepo_c rpm-sign gnupg2 gawk gh
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: repo-fedora-*
+          path: repos
+
+      - uses: actions/configure-pages@v6
+        id: pages
+
+      - name: Sign the packages
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+        run: |
+          [ -n "$RPM_SIGNING_KEY" ] || { echo "the RPM_SIGNING_KEY secret is not set"; exit 1; }
+          gpg --batch --import <<<"$RPM_SIGNING_KEY"
+          key=$(gpg --list-secret-keys --with-colons | awk -F: '$1 == "fpr" { print $10; exit }')
+          echo "key=$key" >> "$GITHUB_ENV"
+          rpmsign --define "_gpg_name $key" --addsign repos/*/*.rpm
+
+      - name: Assemble the repository site
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          RELEASE_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ github.ref_name }}/
+        run: |
+          mkdir site
+          gpg --armor --export "$key" > site/RPM-GPG-KEY
+          for dir in repos/repo-fedora-*; do
+            out=site/${dir#repos/repo-}
+            mkdir "$out"
+            createrepo_c --baseurl "$RELEASE_URL" --outputdir "$out" "$dir"
+            gpg --batch --local-user "$key" --detach-sign --armor "$out/repodata/repomd.xml"
+          done
+          name=${GITHUB_REPOSITORY#*/}
+          cat > "site/$name.repo" <<REPO
+          [$name]
+          name=$name
+          baseurl=$PAGES_URL/fedora-\$releasever/
+          gpgcheck=1
+          repo_gpgcheck=1
+          gpgkey=$PAGES_URL/RPM-GPG-KEY
+          REPO
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          name=${GITHUB_REPOSITORY#*/}
+          cat > notes.md <<NOTES
+          Install from the dnf repository, not from the RPMs below, so that \`dnf\` checks signatures and upgrades:
+
+          \`\`\`bash
+          sudo dnf config-manager addrepo --from-repofile=$PAGES_URL/$name.repo
+          sudo dnf install bc250-rocm
+          sudo reboot
+          \`\`\`
+          NOTES
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file notes.md \
+            --generate-notes repos/*/*.rpm
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy

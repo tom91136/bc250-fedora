@@ -1,0 +1,13 @@
+[Unit]
+Description=AMD BC-250 Dynamic Fan Speed & Thermal Curve Daemon
+After=multi-user.target lm_sensors.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bc250 fan daemon --curve aggressive
+Restart=always
+RestartSec=5
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target
