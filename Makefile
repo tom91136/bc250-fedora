@@ -1,5 +1,5 @@
 FEDORA  := 44 45
-VERSION := 0.1.0
+VERSION := 0.1.1
 
 top := $(CURDIR)/build/work
 

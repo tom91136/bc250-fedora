@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 pub const PERF_MODE_TRIGGER: &str = "/run/bc250/perf_mode";
 pub const MIN_FREQ_MHZ: u32 = 350;
 pub const MAX_FREQ_MHZ: u32 = 1850;
+pub const MAX_FREQ_ENV: &str = "BC250_MAX_MHZ";
 const THROTTLE_FREQ_MHZ: u32 = 1000;
 const THROTTLE_TEMP_MILLICELSIUS: u32 = 85_000;
 const RECOVERY_TEMP_MILLICELSIUS: u32 = 75_000;
@@ -38,6 +39,20 @@ fn find_gpu_temp_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+// Boards with weak cooling hang the gfx ring under sustained load at full boost
+fn max_freq_mhz() -> u32 {
+    match std::env::var(MAX_FREQ_ENV) {
+        Err(_) => MAX_FREQ_MHZ,
+        Ok(v) => match v.trim().parse::<u32>() {
+            Ok(f) => f.clamp(MIN_FREQ_MHZ, MAX_FREQ_MHZ),
+            Err(_) => {
+                eprintln!("[bc250-governor] Ignoring {}={:?}: not a number of MHz", MAX_FREQ_ENV, v);
+                MAX_FREQ_MHZ
+            }
+        },
+    }
 }
 
 fn read_u32(path: &Path) -> u32 {
@@ -70,10 +85,13 @@ pub fn run_governor() -> Result<(), String> {
 }
 
 fn scale(gfx: &Gfx, busy_path: &Path, temp_path: Option<&Path>) -> Result<(), String> {
+    let max_freq = max_freq_mhz();
+    let throttle_freq = THROTTLE_FREQ_MHZ.min(max_freq);
+
     // Set initial clock to idle base
     let mut current_freq = MIN_FREQ_MHZ;
     gfx.set_frequency(current_freq)?;
-    println!("[bc250-governor] Started frequency scaling: {} MHz idle -> {} MHz boost", MIN_FREQ_MHZ, MAX_FREQ_MHZ);
+    println!("[bc250-governor] Started frequency scaling: {} MHz idle -> {} MHz boost", MIN_FREQ_MHZ, max_freq);
 
     let mut last_adjust = Instant::now();
     let mut load_samples = Vec::new();
@@ -84,10 +102,10 @@ fn scale(gfx: &Gfx, busy_path: &Path, temp_path: Option<&Path>) -> Result<(), St
         let perf_mode = Path::new(PERF_MODE_TRIGGER).exists();
 
         if perf_mode {
-            if current_freq != MAX_FREQ_MHZ {
-                println!("[bc250-governor] Performance mode active: pinning to {} MHz", MAX_FREQ_MHZ);
-                gfx.set_frequency(MAX_FREQ_MHZ)?;
-                current_freq = MAX_FREQ_MHZ;
+            if current_freq != max_freq {
+                println!("[bc250-governor] Performance mode active: pinning to {} MHz", max_freq);
+                gfx.set_frequency(max_freq)?;
+                current_freq = max_freq;
             }
             std::thread::sleep(Duration::from_millis(500));
             continue;
@@ -104,9 +122,9 @@ fn scale(gfx: &Gfx, busy_path: &Path, temp_path: Option<&Path>) -> Result<(), St
         if let Some(tp) = temp_path {
             let temp = read_u32(tp);
             if temp >= THROTTLE_TEMP_MILLICELSIUS && !is_throttled {
-                println!("[bc250-governor] Temperature reached {}°C, throttling to {} MHz", temp / 1000, THROTTLE_FREQ_MHZ);
+                println!("[bc250-governor] Temperature reached {}°C, throttling to {} MHz", temp / 1000, throttle_freq);
                 is_throttled = true;
-                current_freq = THROTTLE_FREQ_MHZ;
+                current_freq = throttle_freq;
                 gfx.set_frequency(current_freq)?;
             } else if temp <= RECOVERY_TEMP_MILLICELSIUS && is_throttled {
                 println!("[bc250-governor] Temperature cooled to {}°C, resuming dynamic scaling", temp / 1000);
@@ -123,10 +141,10 @@ fn scale(gfx: &Gfx, busy_path: &Path, temp_path: Option<&Path>) -> Result<(), St
             };
 
             let target_freq = if avg_load >= 60 {
-                MAX_FREQ_MHZ
+                max_freq
             } else if avg_load >= 30 {
                 // Progressive step up
-                (current_freq + 200).min(MAX_FREQ_MHZ)
+                (current_freq + 200).min(max_freq)
             } else if avg_load >= 15 {
                 current_freq
             } else {
